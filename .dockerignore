@@ -1,0 +1,16 @@
+node_modules
+npm-debug.log*
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+auth
+data
+bridge.db*
+*.log
+pid.txt
+README.md
+Dockerfile
+docker-compose*.yml
+.dockerignore

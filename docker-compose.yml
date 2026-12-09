@@ -1,0 +1,34 @@
+# Dokploy: create a "Compose" service from this repo (or use the plain Dockerfile build type).
+# Attach your domain in Dokploy > Domains: service "panel", container port 3060, HTTPS on.
+services:
+  panel:
+    build: .
+    restart: unless-stopped
+    init: false            # tini is already PID 1 inside the image
+    stop_grace_period: 30s # time for every bot to shut down cleanly
+    environment:
+      PANEL_PORT: "3060"
+      DEFAULT_COUNTRY_CODE: ${DEFAULT_COUNTRY_CODE:-880}
+      BOT_PORT_START: ${BOT_PORT_START:-4100}
+      PANEL_TRUST_PROXY: ${PANEL_TRUST_PROXY:-true}
+      PANEL_SECURE_COOKIES: ${PANEL_SECURE_COOKIES:-true}
+      LOG_LEVEL: ${LOG_LEVEL:-info}              # debug | info | warn | error
+      BAILEYS_LOG_LEVEL: ${BAILEYS_LOG_LEVEL:-warn}  # set to info/debug to trace the WhatsApp library
+      LOG_QR: ${LOG_QR:-false}                   # true = also print QR codes as ASCII in the logs
+      TZ: ${TZ:-UTC}
+    expose:
+      - "3060"
+    volumes:
+      - wa-bridge-data:/data    # accounts, bot sessions (WhatsApp logins!), databases, per-bot logs
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "10" }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3060/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+
+volumes:
+  wa-bridge-data:

@@ -378,6 +378,7 @@ async function onMessage(msg) {
 
 // ---------- 10-minute timer ----------
 async function checkTimers() {
+  return; // default message temporarily OFF
   if (!state.connected) return;
   const now = Date.now();
   for (const p of q.duePending.all(now)) {

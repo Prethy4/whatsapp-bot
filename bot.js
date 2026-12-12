@@ -54,7 +54,7 @@ const SETTINGS = {
 
 const AUTH_DIR = process.env.AUTH_DIR || path.join(__dirname, 'auth');
 
-const logger = pino({ level: 'warn' });
+const logger = pino({ level: process.env.BAILEYS_LOG_LEVEL || 'warn' });
 
 // Shared with the web page
 const state = { qr: null, connected: false, me: null, lastError: null, since: null };
@@ -837,6 +837,8 @@ async function resetLogin() {
 }
 
 module.exports = { state, refreshGroups: () => refreshGroups(), resetLogin, SETTINGS };
+
+for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => process.exit(0));
 
 start();
 require('./web').startWeb(module.exports);

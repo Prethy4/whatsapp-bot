@@ -6,7 +6,6 @@ const { spawn } = require('child_process');
 const cfg = require('./config');
 const { db, botDir } = require('./db');
 const { numberMatches } = require('./util');
-const log = require('../logger').make('supervisor');
 
 const BOT_JS = path.join(cfg.ROOT, 'bot.js');
 const BACKOFF_MS = [2000, 5000, 15000, 60000]; // then 60 s every time
@@ -48,19 +47,7 @@ function writeLog(p, chunk) {
     });
   }
 }
-// Every line a bot prints is also copied to the panel's stdout (=> docker/Dokploy logs), prefixed with the bot.
-function tee(p, kind, chunk) {
-  p.partial = p.partial || {};
-  const text = (p.partial[kind] || '') + chunk.toString('utf8');
-  const lines = text.split(/\r?\n/);
-  p.partial[kind] = lines.pop(); // incomplete last line waits for more data
-  const out = kind === 'err' ? process.stderr : process.stdout;
-  for (const l of lines) if (l.trim()) out.write(`[bot ${p.tag || p.id}] ${l}\n`);
-}
-const note = (p, msg, level = 'info') => {
-  log[level](`[${p.tag || p.id}] ${msg}`);
-  writeLog(p, Buffer.from(`[panel ${new Date().toISOString()}] ${msg}\n`));
-};
+const note = (p, msg) => writeLog(p, Buffer.from(`[panel ${new Date().toISOString()}] ${msg}\n`));
 
 // ----- lock file: one process per bot folder -----
 function takeLock(id) {
@@ -83,11 +70,11 @@ function launch(botId) {
   if (!p.log) openLog(p);
 
   const lockErr = takeLock(botId);
-  if (lockErr) { note(p, lockErr, 'warn'); return scheduleRestart(p, lockErr); }
+  if (lockErr) { note(p, lockErr); return scheduleRestart(p, lockErr); }
 
   isPortFree(bot.internal_port).then((free) => {
     if (p.stopping || p.child || procs.get(botId) !== p) return;
-    if (!free) { note(p, `Port ${bot.internal_port} is busy`, 'warn'); return scheduleRestart(p, 'port busy'); }
+    if (!free) { note(p, `Port ${bot.internal_port} is busy`); return scheduleRestart(p, 'port busy'); }
 
     const env = {
       PATH: process.env.PATH,
@@ -99,7 +86,6 @@ function launch(botId) {
       WEB_USER: 'panel',
       WEB_PASSWORD: bot.internal_password,
     };
-    for (const k of ['TZ', 'LOG_LEVEL', 'BAILEYS_LOG_LEVEL', 'LOG_QR']) if (process.env[k]) env[k] = process.env[k];
     if (process.platform === 'win32') for (const k of ['SystemRoot', 'windir', 'TEMP', 'TMP']) if (process.env[k]) env[k] = process.env[k];
 
     const child = spawn(process.execPath, [BOT_JS], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -108,15 +94,14 @@ function launch(botId) {
     p.startedAt = Date.now();
     fs.writeFileSync(path.join(dir, '.lock'), String(child.pid));
     note(p, `Started (pid ${child.pid}, port ${bot.internal_port})`);
-    child.stdout.on('data', (d) => { writeLog(p, d); tee(p, 'out', d); });
-    child.stderr.on('data', (d) => { writeLog(p, d); tee(p, 'err', d); });
-    child.on('error', (e) => note(p, `Spawn error: ${e.message}`, 'error'));
+    child.stdout.on('data', (d) => writeLog(p, d));
+    child.stderr.on('data', (d) => writeLog(p, d));
+    child.on('error', (e) => note(p, `Spawn error: ${e.message}`));
     child.on('exit', (code, sig) => {
       try { if (fs.readFileSync(path.join(dir, '.lock'), 'utf8') === String(child.pid)) fs.rmSync(path.join(dir, '.lock'), { force: true }); } catch (_) {}
       p.child = null;
       live.delete(botId);
-      for (const k of ['out', 'err']) if (p.partial?.[k]?.trim()) tee(p, k, '\n');
-      note(p, `Exited (code ${code}, signal ${sig}) after ${Math.round((Date.now() - p.startedAt) / 1000)}s`, p.stopping || code === 0 ? 'info' : 'error');
+      note(p, `Exited (code ${code}, signal ${sig})`);
       if (p.onExit) p.onExit();
       if (p.stopping) return;
       if (Date.now() - p.startedAt > 120000) p.failures = 0; // it ran fine for a while
@@ -130,7 +115,7 @@ function scheduleRestart(p, why) {
   const delay = BACKOFF_MS[Math.min(p.failures, BACKOFF_MS.length - 1)];
   p.failures++;
   p.restarting = true;
-  note(p, `Restarting in ${delay / 1000}s (${why}, failure #${p.failures})`, 'warn');
+  note(p, `Restarting in ${delay / 1000}s (${why})`);
   clearTimeout(p.timer);
   p.timer = setTimeout(() => launch(p.id), delay);
 }
@@ -140,7 +125,7 @@ function start(botId) {
   let p = procs.get(botId);
   if (p && (p.child || p.restarting) && !p.stopping) return;
   if (p && p.stopping) return; // wait for stop to finish
-  p = { id: botId, tag: (getBot(botId) || {}).name ? `${getBot(botId).name}/${botId}` : botId, child: null, stopping: false, failures: 0, timer: null, restarting: false };
+  p = { id: botId, child: null, stopping: false, failures: 0, timer: null, restarting: false };
   procs.set(botId, p);
   launch(botId);
 }
@@ -148,7 +133,6 @@ function start(botId) {
 function stop(botId) {
   const p = procs.get(botId);
   if (!p) return Promise.resolve();
-  log.info(`[${p.tag || botId}] Stop requested`);
   p.stopping = true;
   clearTimeout(p.timer);
   live.delete(botId);
@@ -158,7 +142,7 @@ function stop(botId) {
     if (!p.child) return done();
     p.onExit = done;
     p.child.kill('SIGTERM');
-    setTimeout(() => { if (p.child) { note(p, 'Did not exit within 5s, sending SIGKILL', 'warn'); try { p.child.kill('SIGKILL'); } catch (_) {} } }, 5000);
+    setTimeout(() => { if (p.child) try { p.child.kill('SIGKILL'); } catch (_) {} }, 5000);
   });
 }
 
@@ -168,15 +152,7 @@ async function restart(botId) {
 }
 
 function startAll() {
-  // PIDs restart from a small number in every container, so a lock left by the previous container is always stale.
-  try {
-    for (const id of fs.readdirSync(path.join(cfg.DATA_DIR, 'bots'))) {
-      const f = path.join(cfg.DATA_DIR, 'bots', id, '.lock');
-      if (fs.existsSync(f)) { fs.rmSync(f, { force: true }); log.warn(`Removed stale lock file for bot ${id} (left by a previous run)`); }
-    }
-  } catch (e) { log.warn(`Could not scan for stale locks: ${e.message}`); }
   const rows = db.prepare("SELECT id FROM bots WHERE desired_state = 'running'").all();
-  log.info(`Auto-starting ${rows.length} bot(s) that were running before`);
   rows.forEach((r, i) => setTimeout(() => start(r.id), i * 500));
 }
 
@@ -202,7 +178,6 @@ async function checkNumber(bot, status, reset) {
   if (!status || !status.connected || !status.me) return 'skip';
   if (numberMatches(status.me, bot.wa_phone)) { wrong.delete(bot.id); return 'ok'; }
   wrong.set(bot.id, status.me.split(':')[0].split('@')[0]);
-  log.warn(`[${bot.name}/${bot.id}] WRONG NUMBER scanned (${wrong.get(bot.id)}, expected ${bot.wa_phone}); resetting login`);
   await reset(bot);
   return 'reset';
 }
@@ -214,16 +189,9 @@ async function pollOne(bot) {
     const r = await botFetch(bot, '/api/status', { timeout: 4000 });
     if (!r.ok) return;
     const s = await r.json();
-    const prev = live.get(bot.id);
     live.set(bot.id, { connected: !!s.connected, hasQr: !!s.qr, me: s.me || null, at: Date.now() });
-    if (!prev || prev.connected !== !!s.connected || prev.hasQr !== !!s.qr) {
-      log.info(`[${bot.name}/${bot.id}] status: ${s.connected ? 'connected as ' + s.me : s.qr ? 'waiting for QR scan' : 'connecting'}${s.lastError ? ' (last error: ' + s.lastError + ')' : ''}`);
-    }
     await checkNumber(bot, s, (b) => botFetch(b, '/api/reset-login', { method: 'POST', body: {} }).catch(() => {}));
-  } catch (e) {
-    if (live.has(bot.id)) log.warn(`[${bot.name}/${bot.id}] status poll failed: ${e.message}`);
-    live.delete(bot.id);
-  }
+  } catch (_) { live.delete(bot.id); }
 }
 
 // Poll now if we have no status yet (e.g. just started)

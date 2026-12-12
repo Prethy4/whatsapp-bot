@@ -1,6 +1,4 @@
 // Control panel: accounts + many isolated WhatsApp bots. The only public web entry point.
-const logs = require('../logger');
-const log = logs.make('panel');
 const fs = require('fs');
 const crypto = require('crypto');
 const express = require('express');
@@ -20,19 +18,6 @@ const app = express();
 app.disable('x-powered-by');
 if (cfg.TRUST_PROXY) app.set('trust proxy', 1);
 app.use(express.urlencoded({ extended: false, limit: '100kb' }));
-
-// Health check for Docker / Dokploy (no auth, not logged). Verifies the database answers.
-app.get('/healthz', (_req, res) => {
-  try { db.prepare('SELECT 1').get(); res.json({ ok: true, uptime: Math.round(process.uptime()) }); }
-  catch (e) { log.error('healthcheck failed:', e); res.status(503).json({ ok: false }); }
-});
-
-// Access log: one line per request (method, path, status, time, ip, user)
-app.use((req, res, next) => {
-  const t = Date.now();
-  res.on('finish', () => log.info(`${req.method} ${req.path} -> ${res.statusCode} ${Date.now() - t}ms ip=${req.ip} user=${req.user ? req.user.id : '-'}`));
-  next();
-});
 
 // ---------- helpers ----------
 function parseCookies(req) {
@@ -71,7 +56,6 @@ app.use((req, res, next) => {
   let ok = false;
   try { ok = !!src && new URL(src).host === req.headers.host; } catch (_) {}
   if (ok) return next();
-  log.warn(`CSRF/origin check failed: ${req.method} ${req.path} origin=${req.headers.origin || '-'} referer=${req.headers.referer || '-'} host=${req.headers.host} (behind a proxy? set PANEL_TRUST_PROXY=true and forward the Host header)`);
   res.status(403);
   return req.path.startsWith('/api/') ? res.json({ error: 'Forbidden (bad origin)' }) : html(res, pages.messagePage('Forbidden', 'This request did not come from the panel.'), 403);
 });
@@ -135,7 +119,6 @@ app.post('/auth/signup', async (req, res) => {
     return signupView(res, v, { phone: 'An account with this phone number already exists.' }, 400);
   }
   createSession(res, Number(id));
-  log.info(`Signup: user ${id} phone=${phone}`);
   res.redirect('/bots');
 });
 
@@ -146,24 +129,20 @@ app.post('/auth/login', async (req, res) => {
   const phone = normalizePhone(b.phone, cfg.DEFAULT_COUNTRY_CODE) || String(b.phone || '').replace(/\D/g, '').slice(0, 20);
   const keys = ['phone:' + phone, 'ip:' + req.ip];
   if (keys.some((k) => failCount(k) >= MAX_FAILS)) {
-    log.warn(`Login blocked (rate limit): phone=${phone} ip=${req.ip}`);
     return html(res, pages.loginPage({ error: 'Too many failed attempts. Please try again in 15 minutes.', phone: b.phone }), 429);
   }
   const user = db.prepare('SELECT * FROM users WHERE phone = ?').get(phone);
   const ok = await bcrypt.compare(String(b.password || ''), user ? user.password_hash : DUMMY_HASH);
   if (!user || !ok) {
     addFail(...keys);
-    log.warn(`Login failed: phone=${phone} ip=${req.ip} reason=${user ? 'bad password' : 'unknown phone'}`);
     return html(res, pages.loginPage({ error: 'Phone number or password is incorrect.', phone: b.phone }), 401);
   }
   db.prepare('DELETE FROM login_attempts WHERE key = ?').run(keys[0]);
   createSession(res, user.id);
-  log.info(`Login OK: user ${user.id} phone=${phone} ip=${req.ip}`);
   res.redirect('/bots');
 });
 
 app.post('/auth/logout', (req, res) => {
-  if (req.user) log.info(`Logout: user ${req.user.id}`);
   if (req.cookies.sid) db.prepare('DELETE FROM sessions WHERE id = ?').run(req.cookies.sid);
   clearCookie(res, 'sid');
   clearCookie(res, 'active_bot');
@@ -208,13 +187,7 @@ app.post('/bots/new', requireUser, async (req, res) => {
     if (e.code === 'PHONE_TAKEN') return html(res, pages.newBotPage(req.user, { v, errors: { wa_phone: 'This WhatsApp number is already registered to a bot.' } }), 400);
     throw e;
   }
-  try { fs.mkdirSync(require('path').join(botDir(bot.id), 'auth'), { recursive: true }); }
-  catch (e) {
-    log.error(`Could not create folder for new bot ${bot.id}; rolling back:`, e);
-    db.prepare('DELETE FROM bots WHERE id = ?').run(bot.id);
-    return html(res, pages.newBotPage(req.user, { v, errors: { name: 'Server storage is not writable. Check the logs.' } }), 500);
-  }
-  log.info(`Bot created: ${bot.id} name="${name}" wa=${waPhone} port=${bot.internal_port} by user ${req.user.id}`);
+  fs.mkdirSync(require('path').join(botDir(bot.id), 'auth'), { recursive: true });
   sup.start(bot.id);
   res.redirect(`/bots/${bot.id}/open`);
 });
@@ -231,7 +204,6 @@ for (const action of ['start', 'stop', 'restart']) {
   app.post(`/bots/:id/${action}`, requireUser, async (req, res) => {
     const bot = ownedBot(req, req.params.id);
     if (!bot) return notFound(req, res);
-    log.info(`Bot ${action}: ${bot.id} (${bot.name}) by user ${req.user.id}`);
     if (action === 'stop') { db.prepare("UPDATE bots SET desired_state = 'stopped' WHERE id = ?").run(bot.id); await sup.stop(bot.id); }
     else {
       db.prepare("UPDATE bots SET desired_state = 'running' WHERE id = ?").run(bot.id);
@@ -253,7 +225,6 @@ app.post('/bots/:id/delete', requireUser, async (req, res) => {
   if (String((req.body || {}).confirm_name || '').trim() !== bot.name) {
     return html(res, pages.deletePage(req.user, bot, 'The name does not match. Nothing was deleted.'), 400);
   }
-  log.warn(`Bot DELETED: ${bot.id} (${bot.name}) by user ${req.user.id}`);
   await sup.stop(bot.id);
   fs.rmSync(botDir(bot.id), { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   db.prepare('DELETE FROM bots WHERE id = ?').run(bot.id);
@@ -320,7 +291,6 @@ app.post('/account/password', requireUser, async (req, res) => {
   if (String(b.password || '').length < 8) errors.password = 'Use at least 8 characters.';
   else if (b.password !== b.password2) errors.password2 = 'Passwords do not match.';
   if (Object.keys(errors).length) return html(res, pages.accountPage(req.user, { errors }), 400);
-  log.info(`Password changed: user ${req.user.id}`);
   db.prepare('UPDATE users SET password_hash=?, updated_at=? WHERE id=?').run(await bcrypt.hash(b.password, 12), Date.now(), req.user.id);
   db.prepare('DELETE FROM sessions WHERE user_id = ? AND id != ?').run(req.user.id, req.cookies.sid); // log out other devices
   res.redirect('/account?msg=' + encodeURIComponent('Password changed.'));
@@ -329,7 +299,7 @@ app.post('/account/password', requireUser, async (req, res) => {
 app.use(notFound);
 app.use((err, req, res, _next) => {
   if (err && err.type === 'entity.parse.failed') return res.status(400).json({ error: 'Bad request body' });
-  log.error(`Unhandled error on ${req.method} ${req.path}:`, err);
+  console.error('Panel error:', err);
   if (res.headersSent) return;
   res.status(500);
   return req.path.startsWith('/api/') ? res.json({ error: 'Server error' }) : html(res, pages.messagePage('Something went wrong', 'Please try again.'), 500);
@@ -337,39 +307,29 @@ app.use((err, req, res, _next) => {
 
 // ---------- start / stop ----------
 if (require.main === module) {
-  logs.installCrashHandlers(log);
-  log.info(`Panel starting: node ${process.version} pid=${process.pid} env=${process.env.NODE_ENV || '-'} tz=${process.env.TZ || 'UTC'}`);
-  log.info(`Config: host=${cfg.HOST} port=${cfg.PORT} data=${cfg.DATA_DIR} secureCookies=${cfg.SECURE_COOKIES} trustProxy=${cfg.TRUST_PROXY} botPortStart=${cfg.BOT_PORT_START} logLevel=${process.env.LOG_LEVEL || 'info'}`);
-  if (!cfg.SECURE_COOKIES) log.warn('PANEL_SECURE_COOKIES is false: set it to true when serving over HTTPS (Dokploy domain with SSL).');
-  if (!cfg.TRUST_PROXY) log.warn('PANEL_TRUST_PROXY is false: behind Dokploy/Traefik set it to true or all users share the proxy IP in rate limits.');
-  try { fs.accessSync(cfg.DATA_DIR, fs.constants.W_OK); } catch (e) { log.error(`Data dir ${cfg.DATA_DIR} is not writable: ${e.message}`); process.exit(1); }
-  log.info(`Database ready: ${db.prepare('SELECT COUNT(*) n FROM users').get().n} user(s), ${db.prepare('SELECT COUNT(*) n FROM bots').get().n} bot(s)`);
   const server = app.listen(cfg.PORT, cfg.HOST, () => {
-    log.info(`Panel listening on http://${cfg.HOST}:${cfg.PORT}`);
+    console.log(`Panel: http://${cfg.HOST}:${cfg.PORT}  (data: ${cfg.DATA_DIR})`);
     sup.startAll();
     sup.startPolling();
   });
-  server.on('error', (e) => { log.error('Panel could not start:', e.message); process.exit(1); });
+  server.on('error', (e) => { console.error('Panel could not start:', e.message); process.exit(1); });
 
   setInterval(() => {
-    const a = db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(Date.now()).changes;
-    const b = db.prepare('DELETE FROM login_attempts WHERE at < ?').run(Date.now() - WINDOW_MS).changes;
-    log.info(`Cleanup: removed ${a} expired session(s), ${b} old login attempt(s)`);
+    db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(Date.now());
+    db.prepare('DELETE FROM login_attempts WHERE at < ?').run(Date.now() - WINDOW_MS);
   }, 3600 * 1000).unref();
 
   let closing = false;
-  const shutdown = async (sig) => {
+  const shutdown = async () => {
     if (closing) return;
     closing = true;
-    log.info(`Received ${sig}: stopping bots, then exiting`);
+    console.log('Stopping bots…');
     await sup.stopAll();
     server.close();
-    try { db.pragma('wal_checkpoint(TRUNCATE)'); db.close(); log.info('Database closed cleanly'); } catch (e) { log.error('DB close failed:', e.message); }
-    log.info('Shutdown complete');
     process.exit(0);
   };
-  process.on('SIGINT', () => shutdown('SIGINT'));
-  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 }
 
 module.exports = { app };

@@ -7,9 +7,6 @@
 // Web page (QR login, status, CSV import): see web.js and README.md
 
 require('dotenv').config();
-const logs = require('./logger');
-const log = logs.patchConsole('bot'); // every console.* line now has a timestamp + level
-logs.installCrashHandlers(log);
 const path = require('path');
 const pino = require('pino');
 const qrcodeTerminal = require('qrcode-terminal');
@@ -21,13 +18,17 @@ const {
   downloadMediaMessage,
   getContentType,
   normalizeMessageContent,
+  proto,
+  jidNormalizedUser,
   Browsers,
 } = require('@whiskeysockets/baileys');
+const crypto = require('crypto');
 const { q, ensureGroup, label, groupLabel, findGroup, planLinks, applyLinks, parseCsv, linkSummary, groupRole } = require('./db');
 
 // ---------- Settings (edit here) ----------
 const SETTINGS = {
   replyTimeoutMinutes: 10,
+  defaultMessageEnabled: false, // 10-minute "we're reviewing" message: false = off, true = on
   defaultMessage: 'Thanks for your message. Our team is reviewing it and will update you shortly.',
   defaultCooldownMinutes: 60, // don't send the default message to the same group again within this time
   sendDelayMs: 1500,          // gap between messages the bot sends (keeps it human-paced)
@@ -41,13 +42,19 @@ const SETTINGS = {
   notifyOtherLines: true,
   confirmTimeoutMinutes: 3,   // how long a YES/NO question stays open
   csvImportEnabled: false,    // CSV import is switched off until group matching is more accurate
+  syncEdits: true,                 // mirror edits to the copies
+  editWindowMinutes: 15,           // WhatsApp only allows editing your own message for about 15 minutes
+  clientDeleteMode: 'notice',      // 'notice' | 'delete' | 'ignore'
+  syncDeveloperDeletes: true,      // developer deletes a reply -> delete the copy in the client group
+  notifyDisappearing: true,        // tell service lines when a client group changes disappearing messages
+  mirrorClientReactions: true,     // client reacts to a reply -> same emoji on the developer's original
+  mirrorLineReactions: true,       // developer reacts to a forwarded client message -> same emoji on the client's original
+  messageMapDays: 30,              // how long the original -> copies records are kept
 };
 
 const AUTH_DIR = process.env.AUTH_DIR || path.join(__dirname, 'auth');
 
-const logger = pino({ level: process.env.BAILEYS_LOG_LEVEL || 'warn', timestamp: pino.stdTimeFunctions.isoTime });
-log.info(`Starting bot (pid ${process.pid}, node ${process.version}, auth=${AUTH_DIR}, db=${process.env.DB_PATH || 'default'})`);
-for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { log.info(`Received ${sig}, shutting down`); process.exit(0); });
+const logger = pino({ level: 'warn' });
 
 // Shared with the web page
 const state = { qr: null, connected: false, me: null, lastError: null, since: null };
@@ -63,9 +70,9 @@ let sock;
 const ownSentIds = new Set();
 let queue = Promise.resolve();
 
-function enqueueSend(jid, content) {
+function enqueueSend(jid, content, options) {
   const p = queue.then(async () => {
-    const sent = await sock.sendMessage(jid, content);
+    const sent = await sock.sendMessage(jid, content, options);
     if (sent?.key?.id) {
       ownSentIds.add(sent.key.id);
       if (ownSentIds.size > 5000) ownSentIds.clear();
@@ -80,8 +87,19 @@ function enqueueSend(jid, content) {
 const reply = (jid, text) => enqueueSend(jid, { text });
 
 // ---------- Reading messages ----------
+// Newer WhatsApp wrappers ({ message: ... }) that normalizeMessageContent does not open
+const FUTURE_WRAPPERS = [
+  'associatedChildMessage', 'groupMentionedMessage', 'lottieStickerMessage', 'botInvokeMessage', 'questionMessage',
+  'pollCreationMessageV4', 'pollCreationMessageV5', 'statusMentionMessage', 'groupStatusMentionMessage', 'limitSharingMessage',
+];
+
 function readMessage(msg) {
-  const content = normalizeMessageContent(msg.message);
+  let content = normalizeMessageContent(msg.message);
+  for (let i = 0; i < 5; i++) {
+    const w = FUTURE_WRAPPERS.find((k) => content?.[k]?.message);
+    if (!w) break;
+    content = normalizeMessageContent(content[w].message);
+  }
   if (!content) return null;
   const type = getContentType(content);
   if (!type) return null;
@@ -97,6 +115,7 @@ const MEDIA = {
   audioMessage: 'audio',
   documentMessage: 'document',
   stickerMessage: 'sticker',
+  ptvMessage: 'ptv', // round video note
 };
 
 const download = (msg, info) =>
@@ -122,6 +141,10 @@ async function copyTo(jid, msg, info, labelText, buffer) {
     if (kind === 'video') push(await enqueueSend(jid, { video: buf, caption: withLabel(i.caption) }));
     if (kind === 'document')
       push(await enqueueSend(jid, { document: buf, mimetype: i.mimetype, fileName: i.fileName || 'file', caption: withLabel(i.caption) }));
+    if (kind === 'ptv') {
+      if (labelText) push(await enqueueSend(jid, { text: `${labelText}\n(video note below)` }));
+      try { push(await enqueueSend(jid, { video: buf, ptv: true })); } catch (_) { push(await enqueueSend(jid, { video: buf })); }
+    }
     if (kind === 'audio' || kind === 'sticker') {
       if (labelText) push(await enqueueSend(jid, { text: `${labelText}\n(${kind === 'audio' ? 'voice note' : 'sticker'} below)` }));
       if (kind === 'audio') push(await enqueueSend(jid, { audio: buf, mimetype: i.mimetype || 'audio/ogg; codecs=opus', ptt: !!i.ptt }));
@@ -307,6 +330,321 @@ async function handleCommand(chatJid, text, msg, info) {
   }
 }
 
+// ---------- Edits, deletes, disappearing messages, reactions ----------
+// Types that are never real user messages: ignore silently (never forward a placeholder)
+const SKIP_TYPES = new Set([
+  'senderKeyDistributionMessage', 'messageContextInfo',
+  'keepInChatMessage', 'pinInChatMessage',
+  'albumMessage', // header only: the photos/videos arrive as separate messages
+]);
+// Encrypted or stand-in types we cannot read: forward nothing, but log them so we can see if they occur
+const UNREADABLE_TYPES = new Set([
+  'encReactionMessage', 'encCommentMessage', 'encEventResponseMessage', 'pollUpdateMessage', 'placeholderMessage',
+]);
+// Real user content we cannot copy: only these get the "please check the original group" placeholder
+const PLACEHOLDER_OK = new Set([
+  'contactMessage', 'contactsArrayMessage', 'pollCreationMessage', 'pollCreationMessageV2', 'pollCreationMessageV3',
+  'liveLocationMessage', 'eventMessage', 'groupInviteMessage',
+]);
+const isForwardable = (type) =>
+  type === 'conversation' || type === 'extendedTextMessage' || type === 'locationMessage' || !!MEDIA[type] || PLACEHOLDER_OK.has(type);
+
+function logUnknownType(chat, type) {
+  if (!chat.endsWith('@g.us')) return;
+  console.log(`Unknown message type: ${type} in ${label(ensureGroup(chat))}`);
+  q.log.run(Date.now(), chat, '', 'WhatsApp', 'unknown_type', type);
+}
+const EDITED_PREFIX = '✏️ Edited message: ';
+
+function copyKinds(info, count) {
+  if (info.type === 'audioMessage' || info.type === 'stickerMessage' || info.type === 'ptvMessage') return count > 1 ? ['label', 'media'] : ['media'];
+  if (MEDIA[info.type]) return ['media'];
+  return ['text'];
+}
+
+// Remember "original message -> the copies the bot posted", so edits, deletes and reactions can find them
+function recordCopies(msg, info, direction, copyChat, ids) {
+  try {
+    const kinds = copyKinds(info, ids.length);
+    const now = Date.now();
+    ids.forEach((id, i) => q.addMap.run(msg.key.remoteJid, msg.key.id, msg.key.participant || null, copyChat, id, direction, kinds[i] || 'text', info.text || '', now));
+  } catch (e) {
+    console.error('Could not remember copy:', e.message);
+  }
+}
+
+const labelled = (labelText, t) => (labelText ? `${labelText}\n${t || ''}`.trim() : t || '');
+const ownKey = (chat, id) => ({ remoteJid: chat, id, fromMe: true });
+const shorten = (t, n) => (t.length > n ? `${t.slice(0, n)}…` : t);
+
+async function handleSyncEvent(msg, info) {
+  const chat = msg.key.remoteJid;
+  if (!chat.endsWith('@g.us') || msg.key.fromMe) return;
+  const group = ensureGroup(chat);
+  if (group.is_admin) return;
+  if (info.type === 'reactionMessage') return handleReaction(msg, chat, info.inner);
+  const pm = info.inner;
+  const T = proto.Message.ProtocolMessage.Type;
+  if (pm.type === T.MESSAGE_EDIT) return handleEdit(msg, chat, group, pm);
+  if (pm.type === T.REVOKE) return handleRevoke(msg, chat, group, pm);
+  if (pm.type === T.EPHEMERAL_SETTING) return onEphemeral(chat, Number(pm.ephemeralExpiration || 0), true);
+  // every other protocol type (security, history sync, key share, ...): ignore
+}
+
+async function handleEdit(msg, chat, group, pm) {
+  if (!SETTINGS.syncEdits) return;
+  const origId = pm.key?.id;
+  const edited = pm.editedMessage ? readMessage({ message: pm.editedMessage }) : null;
+  if (!origId || !edited) return;
+  const rows = q.mapByOriginal.all(chat, origId).filter((r) => r.kind !== 'label');
+  if (!rows.length) return;
+
+  const now = Date.now();
+  const sender = msg.pushName || 'Client';
+  const done = new Set();      // chats where an edit worked
+  const fallback = new Map();  // chat -> first row that needs the "Edited message" post
+  for (const row of rows) {
+    const fresh = now - row.created_at < SETTINGS.editWindowMinutes * 60000;
+    const body = row.original_text.startsWith(EDITED_PREFIX) ? EDITED_PREFIX + edited.text : edited.text;
+    // Baileys 6.7 cannot change only a media caption (it would have to upload the media again),
+    // so captioned media always uses the fallback post.
+    if (row.kind === 'text' && fresh) {
+      try {
+        const text = row.direction === 'to_line' ? labelled(forwardLabel(group, sender), body) : body;
+        await enqueueSend(row.copy_chat, { text, edit: ownKey(row.copy_chat, row.copy_id) });
+        q.setMapText.run(body, row.copy_chat, row.copy_id);
+        done.add(row.copy_chat);
+        continue;
+      } catch (e) {
+        console.error(`Edit in ${groupLabel(row.copy_chat)} failed:`, e.message);
+      }
+    }
+    if (!fallback.has(row.copy_chat)) fallback.set(row.copy_chat, row);
+  }
+  for (const [copyChat, row] of fallback) {
+    if (done.has(copyChat)) continue;
+    try {
+      const text = EDITED_PREFIX + edited.text;
+      const sent = await enqueueSend(copyChat, { text: row.direction === 'to_line' ? labelled(forwardLabel(group, sender), text) : text });
+      const id = sent?.key?.id;
+      if (id) {
+        q.addMap.run(row.original_chat, row.original_id, row.original_participant, copyChat, id, row.direction, 'text', text, Date.now());
+        if (row.direction === 'to_line') q.addForward.run(id, chat, Date.now());
+      }
+    } catch (e) {
+      console.error(`Edited-message post in ${groupLabel(copyChat)} failed:`, e.message);
+    }
+  }
+  q.log.run(now, chat, rows[0].copy_chat, sender, 'edit', edited.text);
+}
+
+async function handleRevoke(msg, chat, group, pm) {
+  const origId = pm.key?.id;
+  if (!origId) return;
+  const rows = q.mapByOriginal.all(chat, origId);
+  if (!rows.length) return;
+  const now = Date.now();
+  const sender = msg.pushName || 'Client';
+  const sendDelete = (r) => enqueueSend(r.copy_chat, { delete: ownKey(r.copy_chat, r.copy_id) });
+
+  const toLine = rows.filter((r) => r.direction === 'to_line');
+  if (toLine.length && SETTINGS.clientDeleteMode !== 'ignore') {
+    if (SETTINGS.clientDeleteMode === 'delete') {
+      for (const r of toLine) {
+        try { await sendDelete(r); q.delMapCopy.run(r.copy_chat, r.copy_id); }
+        catch (e) { console.error(`Delete in ${groupLabel(r.copy_chat)} failed:`, e.message); }
+      }
+    } else {
+      const original = (toLine.map((r) => r.original_text).find(Boolean) || '').replace(EDITED_PREFIX, '');
+      const text = original ? shorten(original, 300) : '[media]';
+      for (const lineJid of new Set(toLine.map((r) => r.copy_chat))) {
+        try { await reply(lineJid, labelled(forwardLabel(group, sender), `🗑 Client deleted this message: ${text}`)); }
+        catch (e) { console.error(`Delete notice to ${groupLabel(lineJid)} failed:`, e.message); }
+      }
+    }
+    q.log.run(now, chat, toLine[0].copy_chat, sender, 'delete', toLine[0].original_text);
+  }
+
+  const toClient = rows.filter((r) => r.direction === 'to_client');
+  if (toClient.length && SETTINGS.syncDeveloperDeletes) {
+    let failed = false;
+    for (const r of toClient) {
+      try { await sendDelete(r); q.delMapCopy.run(r.copy_chat, r.copy_id); }
+      catch (e) { failed = true; console.error(`Delete in ${groupLabel(r.copy_chat)} failed:`, e.message); }
+    }
+    if (failed) {
+      await reply(chat, `⚠ Could not delete your message in ${groupLabel(toClient[0].copy_chat)}. Please ask an admin to remove it.`).catch(() => {});
+    }
+    q.log.run(now, chat, toClient[0].copy_chat, sender, 'delete', toClient[0].original_text);
+  }
+}
+
+// Disappearing messages: arrive as a protocol message and/or a groups.update event
+const ephKnown = new Map();    // group jid -> last seen duration (seconds)
+const ephNotified = new Map(); // "jid:seconds" -> time of the last notice
+
+function durationText(s) {
+  if (s === 86400) return '24 hours';
+  if (s === 604800) return '7 days';
+  if (s === 7776000) return '90 days';
+  return `${Math.max(1, Math.round(s / 86400))} days`;
+}
+
+// `certain` = a real change event. groups.update is also sent with the current value on every group refresh,
+// so from there only a change from a known earlier value counts.
+async function onEphemeral(chat, seconds, certain) {
+  const prev = ephKnown.get(chat);
+  ephKnown.set(chat, seconds);
+  if (!certain && (prev === undefined || prev === seconds)) return;
+  if (!SETTINGS.notifyDisappearing || !chat.endsWith('@g.us')) return;
+  const group = q.getGroup.get(chat);
+  if (!group || group.is_admin) return;
+  const lines = q.linesForClient.all(chat).map((r) => r.line_jid);
+  if (!lines.length) return;
+  const now = Date.now();
+  const key = `${chat}:${seconds}`;
+  if (now - (ephNotified.get(key) || 0) < 60000) return; // same change reported twice
+  ephNotified.set(key, now);
+  const text = seconds > 0
+    ? `⚠ ${label(group)} turned on disappearing messages (${durationText(seconds)})`
+    : `ℹ ${label(group)} turned off disappearing messages`;
+  for (const line of lines) {
+    try { await reply(line, text); } catch (e) { console.error(`Disappearing notice to ${groupLabel(line)} failed:`, e.message); }
+  }
+  q.log.run(now, chat, lines[0], 'WhatsApp', 'disappearing', text);
+}
+
+async function handleReaction(msg, chat, reaction) {
+  const id = reaction?.key?.id;
+  if (!id) return;
+  const row = q.mapByCopy.get(chat, id);
+  if (!row || row.kind === 'label') return;
+  const enabled = row.direction === 'to_client' ? SETTINGS.mirrorClientReactions : SETTINGS.mirrorLineReactions;
+  if (!enabled) return;
+  const emoji = reaction.text || '';
+  const key = { remoteJid: row.original_chat, id: row.original_id, fromMe: false };
+  if (row.original_participant) key.participant = row.original_participant;
+  await enqueueSend(row.original_chat, { react: { text: emoji, key } });
+  q.log.run(Date.now(), chat, row.original_chat, msg.pushName || 'Someone', 'reaction', emoji);
+}
+
+// ---------- Reading encrypted edits (newer WhatsApp) ----------
+// The new text is encrypted with a secret that came with the ORIGINAL message.
+// Key = HKDF-SHA256(secret, salt = 32 zero bytes, info = messageId + originalSender + editor + "Message Edit"), AES-256-GCM.
+// Same method as Baileys 7's decryptMessageAddon.
+function getMessageSecret(message) {
+  const s = message?.messageContextInfo?.messageSecret || normalizeMessageContent(message)?.messageContextInfo?.messageSecret;
+  if (!s) return null;
+  const b = Buffer.from(s);
+  return b.length === 32 ? b : null;
+}
+
+// Remember the secret of a message the bot forwarded, so its later edits can be read
+function rememberSecret(msg, chat) {
+  const secret = getMessageSecret(msg.message);
+  if (!secret) return;
+  const alt = [msg.key.participantPn, msg.key.participantLid].filter(Boolean).join(',') || null;
+  q.addSecret.run(chat, msg.key.id, msg.key.participant || null, alt, secret, Date.now());
+}
+
+function senderForms(...values) {
+  const out = new Set();
+  for (const v of values.flatMap((x) => (x ? String(x).split(',') : []))) {
+    out.add(v);
+    try {
+      const n = jidNormalizedUser(v);
+      if (n) out.add(n);
+    } catch (_) { /* not a valid id */ }
+  }
+  return [...out];
+}
+
+// Returns the edited text, or null if it can't be read
+function decryptEditText(msg, chat, targetId) {
+  const stored = q.getSecret.get(chat, targetId);
+  const se = (normalizeMessageContent(msg.message) || {}).secretEncryptedMessage;
+  if (!stored || !se?.encPayload || !se?.encIv) return null;
+  const payload = Buffer.from(se.encPayload);
+  const iv = Buffer.from(se.encIv);
+  if (iv.length !== 12 || payload.length < 17) return null;
+  const originals = senderForms(stored.participant, stored.participant_alt);
+  const editors = senderForms(msg.key.participant, msg.key.participantPn, msg.key.participantLid);
+  for (const o of originals) {
+    for (const a of editors) {
+      try {
+        const key = Buffer.from(crypto.hkdfSync('sha256', Buffer.from(stored.secret), Buffer.alloc(32), Buffer.from(targetId + o + a + 'Message Edit'), 32));
+        const d = crypto.createDecipheriv('aes-256-gcm', key, iv);
+        d.setAuthTag(payload.subarray(payload.length - 16));
+        const plain = Buffer.concat([d.update(payload.subarray(0, payload.length - 16)), d.final()]);
+        const decoded = proto.Message.decode(plain);
+        const edited = decoded.protocolMessage?.editedMessage || decoded;
+        const e = normalizeMessageContent(edited) || {};
+        const t = e.conversation || e.extendedTextMessage?.text || e.imageMessage?.caption ||
+          e.videoMessage?.caption || e.documentMessage?.caption || '';
+        return t || null;
+      } catch (_) { /* wrong sender pair, try the next one */ }
+    }
+  }
+  return null;
+}
+
+// Newer WhatsApp apps send edits encrypted (secretEncryptedMessage). Baileys 6.7 cannot decrypt the new text,
+// so we only tell people that the message changed. At most one notice per message per 5 minutes.
+const encEditNoticed = new Map(); // "chat:id" -> time of the last notice
+async function handleSecretEncrypted(msg, info) {
+  const chat = msg.key.remoteJid;
+  const s = info.inner;
+  if (!(Number(s.secretEncType) === 2 || s.secretEncType === 'MESSAGE_EDIT')) return; // only MESSAGE_EDIT
+  if (!chat.endsWith('@g.us') || msg.key.fromMe) return;
+  const group = ensureGroup(chat);
+  const targetId = s.targetMessageKey?.id;
+  if (group.is_admin || !targetId) return;
+  const rows = q.mapByOriginal.all(chat, targetId).filter((r) => r.kind !== 'label');
+  if (!rows.length) return;
+  const text = decryptEditText(msg, chat, targetId);
+  if (text) return handleEdit(msg, chat, group, { key: { id: targetId }, editedMessage: { conversation: text } });
+  const now = Date.now();
+  const key = `${chat}:${targetId}`;
+  if (now - (encEditNoticed.get(key) || 0) < 5 * 60000) return;
+  encEditNoticed.set(key, now);
+  if (encEditNoticed.size > 5000) encEditNoticed.clear();
+  const sender = msg.pushName || 'Client';
+
+  // quote a message so people can see which one changed; fall back to a plain message if that fails
+  const send = async (jid, text, quotedKey, quotedText) => {
+    const quoted = { key: quotedKey, message: { conversation: quotedText || '[media]' } };
+    try { return await enqueueSend(jid, { text }, { quoted }); } catch (_) { return enqueueSend(jid, { text }); }
+  };
+
+  const toLine = rows.filter((r) => r.direction === 'to_line');
+  for (const lineJid of new Set(toLine.map((r) => r.copy_chat))) {
+    const row = toLine.find((r) => r.copy_chat === lineJid);
+    try {
+      const text = labelled(forwardLabel(group, sender), '✏️ Client edited this message. Open the client group to see the new text.');
+      const sent = await send(lineJid, text, ownKey(lineJid, row.copy_id), shorten(row.original_text.replace(EDITED_PREFIX, ''), 300));
+      const id = sent?.key?.id;
+      if (id) { // 'label' kind: replies to it reach the client, but later edits/reactions never target it
+        q.addMap.run(row.original_chat, row.original_id, row.original_participant, lineJid, id, 'to_line', 'label', row.original_text, Date.now());
+        q.addForward.run(id, chat, Date.now());
+      }
+    } catch (e) {
+      console.error(`Edit notice to ${groupLabel(lineJid)} failed:`, e.message);
+    }
+  }
+
+  const own = rows.find((r) => r.direction === 'to_client');
+  if (own) {
+    try {
+      await send(chat, '⚠ Your edit can\'t be copied to the client group automatically. Delete the reply and send it again if the change matters.',
+        { remoteJid: chat, id: targetId, fromMe: false, ...(own.original_participant ? { participant: own.original_participant } : {}) },
+        shorten(own.original_text.replace(EDITED_PREFIX, ''), 300));
+    } catch (e) {
+      console.error('Edit warning failed:', e.message);
+    }
+  }
+  q.log.run(now, chat, rows[0].copy_chat, sender, 'edit', '[encrypted edit]');
+}
+
 // ---------- Message routing ----------
 async function onMessage(msg) {
   const chat = msg.key.remoteJid;
@@ -314,7 +652,12 @@ async function onMessage(msg) {
   if (msg.key.fromMe && ownSentIds.has(msg.key.id)) return; // the bot's own sends
 
   const info = readMessage(msg);
-  if (!info) { log.debug(`Ignored unsupported message in ${chat}`); return; }
+  if (!info) return;
+  if (SKIP_TYPES.has(info.type)) return;
+  if (UNREADABLE_TYPES.has(info.type)) return logUnknownType(chat, info.type);
+  if (info.type === 'secretEncryptedMessage') return handleSecretEncrypted(msg, info);
+  if (info.type === 'protocolMessage' || info.type === 'reactionMessage') return handleSyncEvent(msg, info);
+  if (!isForwardable(info.type)) return logUnknownType(chat, info.type); // never forward a placeholder for unknown types
 
   const isGroup = chat.endsWith('@g.us');
   const group = isGroup ? ensureGroup(chat) : null;
@@ -342,8 +685,9 @@ async function onMessage(msg) {
       try {
         const ids = await copyTo(line, msg, info, forwardLabel(group, sender), buffer);
         for (const id of ids) q.addForward.run(id, chat, now);
+        recordCopies(msg, info, 'to_line', line, ids);
+        rememberSecret(msg, chat);
         q.log.run(now, chat, line, sender, info.type, info.text);
-        log.info(`Forwarded ${info.type} from client ${label(group)} (sender: ${sender}) -> ${groupLabel(line)}`);
       } catch (e) {
         console.error(`Forward ${label(group)} -> ${groupLabel(line)} failed:`, e.message);
       }
@@ -360,9 +704,10 @@ async function onMessage(msg) {
       return reply(chat, 'Not sent: that client group is no longer linked to this service line.');
     }
     const ids = await copyTo(fwd.client_jid, msg, info, null);
+    recordCopies(msg, info, 'to_client', fwd.client_jid, ids);
+    rememberSecret(msg, chat);
     q.clearPending.run(fwd.client_jid);
     q.log.run(Date.now(), chat, fwd.client_jid, msg.pushName || 'Service line', info.type, info.text);
-    log.info(`Reply ${info.type} from ${groupLabel(chat)} -> client ${groupLabel(fwd.client_jid)} (delivered ${ids.length} part(s))`);
     if (!ids.length) return reply(chat, 'Could not deliver that message type to the client.');
 
     if (SETTINGS.notifyOtherLines) {
@@ -378,8 +723,11 @@ async function onMessage(msg) {
 
 // ---------- 10-minute timer ----------
 async function checkTimers() {
-  return; // default message temporarily OFF
   if (!state.connected) return;
+  if (!SETTINGS.defaultMessageEnabled) {
+    q.duePending.all(Date.now()).forEach((p) => q.clearPending.run(p.client_jid));
+    return;
+  }
   const now = Date.now();
   for (const p of q.duePending.all(now)) {
     q.clearPending.run(p.client_jid);
@@ -388,7 +736,6 @@ async function checkTimers() {
     try {
       await reply(p.client_jid, SETTINGS.defaultMessage);
       q.setDefault.run(p.client_jid, now);
-      log.info(`Reply timeout: sent default message to ${groupLabel(p.client_jid)}`);
       q.log.run(now, 'bot', p.client_jid, 'bot', 'default', SETTINGS.defaultMessage);
     } catch (e) {
       console.error('Default message failed:', e.message);
@@ -396,6 +743,14 @@ async function checkTimers() {
   }
 }
 setInterval(() => checkTimers().catch((e) => console.error('Timer error:', e.message)), 20000);
+
+// Once a day: forget original -> copy records older than messageMapDays
+const pruneMessageMap = () => {
+  q.pruneMap.run(Date.now() - SETTINGS.messageMapDays * 86400000);
+  q.cleanSecrets.run(Date.now() - SETTINGS.messageMapDays * 86400000);
+};
+pruneMessageMap();
+setInterval(pruneMessageMap, 86400000).unref();
 
 // ---------- Connection ----------
 let generation = 0; // ignore events from old connections after a restart
@@ -419,8 +774,8 @@ async function start() {
   sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
     if (qr) {
       state.qr = qr;
-      log.info('New QR code ready - scan it on the bot page (WhatsApp > Linked devices > Link a device)');
-      if (process.env.LOG_QR === 'true') qrcodeTerminal.generate(qr, { small: true });
+      console.log('\nScan the QR code on the web page, or this one: WhatsApp → Linked devices → Link a device\n');
+      qrcodeTerminal.generate(qr, { small: true });
     }
     if (connection === 'open') {
       state.qr = null;
@@ -428,7 +783,7 @@ async function start() {
       state.me = sock.user?.id || null;
       state.since = Date.now();
       state.lastError = null;
-      log.info(`Connected to WhatsApp as ${state.me}`);
+      console.log('Connected as', state.me);
       try {
         const all = await refreshGroups();
         console.log(`In ${Object.keys(all).length} groups.`);
@@ -441,7 +796,6 @@ async function start() {
       state.connected = false;
       const code = lastDisconnect?.error?.output?.statusCode;
       state.lastError = `Disconnected (code ${code || 'unknown'})`;
-      log.warn(`WhatsApp connection closed: code=${code || 'unknown'} reason=${lastDisconnect?.error?.message || 'n/a'}`);
       if (code === DisconnectReason.loggedOut) {
         console.error('Logged out from the phone. Use "Reset login" on the web page (or delete the auth folder) and scan again.');
         state.lastError = 'Logged out. Click "Reset login" and scan a new QR code.';
@@ -454,6 +808,9 @@ async function start() {
 
   sock.ev.on('groups.upsert', (groups) => groups.forEach((g) => ensureGroup(g.id, g.subject)));
   sock.ev.on('groups.update', (updates) => updates.forEach((u) => u.subject && ensureGroup(u.id, u.subject)));
+  sock.ev.on('groups.update', (updates) => updates.forEach((u) => {
+    if ('ephemeralDuration' in u) onEphemeral(u.id, Number(u.ephemeralDuration || 0), false).catch((e) => console.error('Disappearing error:', e.message));
+  }));
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     if (type !== 'notify') return;
@@ -470,7 +827,6 @@ async function start() {
 // Used by the web page's "Reset login" button
 async function resetLogin() {
   const fs = require('fs');
-  log.warn('Reset login requested: logging out and deleting auth folder');
   generation++; // stop the old connection from reconnecting
   try { await sock?.logout(); } catch (_) { /* already logged out */ }
   try { sock?.end?.(); } catch (_) {}

@@ -47,6 +47,24 @@ if (oldLinks) {
            DROP TABLE links;`);
 }
 
+// Which copies the bot posted for each original message (for edits, deletes and reactions)
+db.exec(`
+  CREATE TABLE IF NOT EXISTS message_map (
+    original_chat TEXT,        -- group where the original was written
+    original_id TEXT,          -- WhatsApp message id of the original
+    original_participant TEXT, -- sender id in the group, exactly as received in msg.key.participant
+    copy_chat TEXT,            -- group where the bot posted the copy
+    copy_id TEXT,              -- id of the bot's copy
+    direction TEXT,            -- 'to_line' (client -> service line) | 'to_client' (service line -> client)
+    kind TEXT,                 -- 'text' | 'media' | 'label'
+    original_text TEXT,        -- text or caption at the time of sending
+    created_at INTEGER,
+    PRIMARY KEY (copy_chat, copy_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_message_map_original ON message_map (original_chat, original_id);
+  CREATE INDEX IF NOT EXISTS idx_message_map_created ON message_map (created_at);
+`);
+
 const q = {
   getGroup: db.prepare('SELECT * FROM groups WHERE jid = ?'),
   getGroupByCode: db.prepare('SELECT * FROM groups WHERE code = ?'),
@@ -75,6 +93,13 @@ const q = {
   getDefault: db.prepare('SELECT sent_at FROM defaults_sent WHERE client_jid = ?'),
   setDefault: db.prepare('INSERT OR REPLACE INTO defaults_sent VALUES (?, ?)'),
   log: db.prepare('INSERT INTO log (at, from_jid, to_jid, sender, kind, text) VALUES (?, ?, ?, ?, ?, ?)'),
+
+  addMap: db.prepare('INSERT OR REPLACE INTO message_map VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'),
+  mapByOriginal: db.prepare('SELECT * FROM message_map WHERE original_chat = ? AND original_id = ? ORDER BY created_at, rowid'),
+  mapByCopy: db.prepare('SELECT * FROM message_map WHERE copy_chat = ? AND copy_id = ?'),
+  setMapText: db.prepare('UPDATE message_map SET original_text = ? WHERE copy_chat = ? AND copy_id = ?'),
+  delMapCopy: db.prepare('DELETE FROM message_map WHERE copy_chat = ? AND copy_id = ?'),
+  pruneMap: db.prepare('DELETE FROM message_map WHERE created_at < ?'),
 };
 
 function ensureGroup(jid, name) {
@@ -188,5 +213,23 @@ function groupRole(g) {
   if (clients) return 'service line';
   return 'not linked';
 }
+
+// ---------- Message secrets: needed to read encrypted edits ----------
+db.exec(`
+  CREATE TABLE IF NOT EXISTS message_secrets (
+    chat TEXT,
+    id TEXT,
+    participant TEXT,
+    participant_alt TEXT,   -- other ids of the same sender (phone / lid), comma separated
+    secret BLOB,
+    created_at INTEGER,
+    PRIMARY KEY (chat, id)
+  );
+`);
+Object.assign(q, {
+  addSecret: db.prepare('INSERT OR REPLACE INTO message_secrets VALUES (?, ?, ?, ?, ?, ?)'),
+  getSecret: db.prepare('SELECT * FROM message_secrets WHERE chat = ? AND id = ?'),
+  cleanSecrets: db.prepare('DELETE FROM message_secrets WHERE created_at < ?'),
+});
 
 module.exports = { db, q, ensureGroup, label, groupLabel, findGroup, planLinks, applyLinks, parseCsv, linkSummary, groupRole };

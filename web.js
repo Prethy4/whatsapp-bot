@@ -27,13 +27,6 @@ function startWeb(bot) {
 
   const app = express();
   app.use(express.json({ limit: '5mb' }));
-  // Log every state-changing request (GETs are polled constantly and would flood the log)
-  app.use((req, res, next) => {
-    if (req.method === 'GET') return next();
-    const t = Date.now();
-    res.on('finish', () => console.log(`bot-web ${req.method} ${req.path} -> ${res.statusCode} (${Date.now() - t}ms)`));
-    next();
-  });
 
   // Basic password protection
   app.use((req, res, next) => {
@@ -42,7 +35,6 @@ function startWeb(bot) {
       const [u, ...rest] = Buffer.from(encoded, 'base64').toString().split(':');
       if (safeEqual(u, user) && safeEqual(rest.join(':'), pass)) return next();
     }
-    console.warn(`bot-web auth failed: ${req.method} ${req.path}`);
     setTimeout(() => {
       res.set('WWW-Authenticate', 'Basic realm="WhatsApp Bridge"').status(401).send('Login required');
     }, 800); // slows down password guessing
@@ -81,7 +73,6 @@ function startWeb(bot) {
       const all = await bot.refreshGroups();
       res.json({ count: Object.keys(all).length });
     } catch (e) {
-      console.error('refresh-groups failed:', e.message);
       res.status(500).json({ error: e.message });
     }
   });

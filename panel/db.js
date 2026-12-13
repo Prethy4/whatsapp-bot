@@ -5,6 +5,7 @@ const crypto = require('crypto');
 const Database = require('better-sqlite3');
 const cfg = require('./config');
 const { newBotId } = require('./util');
+const neon = require('./neon');
 
 fs.mkdirSync(path.join(cfg.DATA_DIR, 'bots'), { recursive: true });
 const db = new Database(path.join(cfg.DATA_DIR, 'panel.db'));
@@ -37,6 +38,8 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_attempts ON login_attempts(key, at);
 `);
 
+neon.watch(db); // mirror users/bots writes to Neon when DATABASE_URL is set
+
 const botDir = (id) => path.join(cfg.DATA_DIR, 'bots', id);
 
 // Insert a bot row with a free port. Retries if two requests pick the same port.
@@ -60,4 +63,4 @@ function insertBot({ userId, name, waPhone, notes }) {
   throw new Error('Could not allocate a bot port');
 }
 
-module.exports = { db, botDir, insertBot };
+module.exports = { db, botDir, insertBot, neon };

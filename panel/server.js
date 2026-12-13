@@ -2,11 +2,12 @@
 const logs = require('../logger');
 const log = logs.make('panel');
 const fs = require('fs');
+const http = require('http');
 const crypto = require('crypto');
 const express = require('express');
 const bcrypt = require('bcryptjs');
 const cfg = require('./config');
-const { db, botDir, insertBot } = require('./db');
+const { db, botDir, insertBot, neon } = require('./db');
 const sup = require('./supervisor');
 const pages = require('./pages');
 const { normalizePhone, BOT_ID_RE } = require('./util');
@@ -343,11 +344,14 @@ if (require.main === module) {
   if (!cfg.SECURE_COOKIES) log.warn('PANEL_SECURE_COOKIES is false: set it to true when serving over HTTPS (Dokploy domain with SSL).');
   if (!cfg.TRUST_PROXY) log.warn('PANEL_TRUST_PROXY is false: behind Dokploy/Traefik set it to true or all users share the proxy IP in rate limits.');
   try { fs.accessSync(cfg.DATA_DIR, fs.constants.W_OK); } catch (e) { log.error(`Data dir ${cfg.DATA_DIR} is not writable: ${e.message}`); process.exit(1); }
-  log.info(`Database ready: ${db.prepare('SELECT COUNT(*) n FROM users').get().n} user(s), ${db.prepare('SELECT COUNT(*) n FROM bots').get().n} bot(s)`);
-  const server = app.listen(cfg.PORT, cfg.HOST, () => {
-    log.info(`Panel listening on http://${cfg.HOST}:${cfg.PORT}`);
-    sup.startAll();
-    sup.startPolling();
+  const server = http.createServer(app);
+  neon.init(db).catch(() => {}).then(() => {
+    log.info(`Database ready: ${db.prepare('SELECT COUNT(*) n FROM users').get().n} user(s), ${db.prepare('SELECT COUNT(*) n FROM bots').get().n} bot(s)`);
+    server.listen(cfg.PORT, cfg.HOST, () => {
+      log.info(`Panel listening on http://${cfg.HOST}:${cfg.PORT}`);
+      sup.startAll();
+      sup.startPolling();
+    });
   });
   server.on('error', (e) => { log.error('Panel could not start:', e.message); process.exit(1); });
 
@@ -364,6 +368,7 @@ if (require.main === module) {
     log.info(`Received ${sig}: stopping bots, then exiting`);
     await sup.stopAll();
     server.close();
+    await neon.close();
     try { db.pragma('wal_checkpoint(TRUNCATE)'); db.close(); log.info('Database closed cleanly'); } catch (e) { log.error('DB close failed:', e.message); }
     log.info('Shutdown complete');
     process.exit(0);

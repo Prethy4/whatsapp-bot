@@ -16,6 +16,27 @@ services:
       BAILEYS_LOG_LEVEL: ${BAILEYS_LOG_LEVEL:-warn}  # set to info/debug to trace the WhatsApp library
       LOG_QR: ${LOG_QR:-false}                   # true = also print QR codes as ASCII in the logs
       TZ: ${TZ:-UTC}
+      # Neon mirror of accounts/bots (empty = off)
+      DATABASE_URL: ${DATABASE_URL:-}
+      # Conversation history + PDF export (empty = off / defaults)
+      HISTORY_ENABLED: ${HISTORY_ENABLED:-}
+      HISTORY_RETENTION_DAYS: ${HISTORY_RETENTION_DAYS:-}
+      PANEL_PUBLIC_URL: ${PANEL_PUBLIC_URL:-}
+      STORAGE_PROVIDER: ${STORAGE_PROVIDER:-local}
+      R2_ACCOUNT_ID: ${R2_ACCOUNT_ID:-}
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:-}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:-}
+      R2_BUCKET: ${R2_BUCKET:-}
+      CLOUDINARY_CLOUD_NAME: ${CLOUDINARY_CLOUD_NAME:-}
+      CLOUDINARY_API_KEY: ${CLOUDINARY_API_KEY:-}
+      CLOUDINARY_API_SECRET: ${CLOUDINARY_API_SECRET:-}
+      RUSTFS_ENDPOINT: ${RUSTFS_ENDPOINT:-}
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:-}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:-}
+      RUSTFS_BUCKET: ${RUSTFS_BUCKET:-}
+      RUSTFS_REGION: ${RUSTFS_REGION:-}
+      # Optional BullMQ queue (needs Redis 5+; empty = off)
+      REDIS_URL: ${REDIS_URL:-}
     expose:
       - "3060"
     volumes:

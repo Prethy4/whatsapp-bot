@@ -70,18 +70,57 @@ let sock;
 const ownSentIds = new Set();
 let queue = Promise.resolve();
 
-function enqueueSend(jid, content, options) {
-  const p = queue.then(async () => {
-    const sent = await sock.sendMessage(jid, content, options);
-    if (sent?.key?.id) {
-      ownSentIds.add(sent.key.id);
-      if (ownSentIds.size > 5000) ownSentIds.clear();
+// The actual send: retries on failure, records our own ids, keeps the human-paced gap
+const RETRY_UNIT = Number(process.env.SEND_RETRY_MS) || 3000;
+async function deliver(jid, content, options) {
+  // A send can fail while the connection is reconnecting or WhatsApp times out: retry instead of dropping the message
+  let sent;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      if (!state.connected && attempt > 1) await new Promise((r) => setTimeout(r, RETRY_UNIT * 4 / 3));
+      sent = await sock.sendMessage(jid, content, options);
+      break;
+    } catch (e) {
+      if (attempt >= 4) throw e;
+      console.error(`Send to ${jid} failed (attempt ${attempt}/4): ${e.message}; retrying`);
+      await new Promise((r) => setTimeout(r, attempt * RETRY_UNIT));
     }
-    await new Promise((r) => setTimeout(r, SETTINGS.sendDelayMs));
-    return sent;
-  });
+  }
+  if (sent?.key?.id) {
+    ownSentIds.add(sent.key.id);
+    if (ownSentIds.size > 5000) ownSentIds.clear();
+  }
+  await new Promise((r) => setTimeout(r, SETTINGS.sendDelayMs));
+  return sent;
+}
+
+// Optional BullMQ queue (features/queue, needs REDIS_URL). If it is off or Redis is down, the plain in-memory queue below is used.
+let sendQueue = null;
+try {
+  if (process.env.REDIS_URL) {
+    const dbPath = process.env.DB_PATH || path.join(__dirname, 'bridge.db');
+    sendQueue = require('./features/queue').createSendQueue({
+      botId: process.env.DB_PATH ? path.basename(path.dirname(dbPath)) : 'single', redisUrl: process.env.REDIS_URL,
+      dataDir: path.dirname(dbPath), deliver: (jid, content, options) => deliver(jid, content, options),
+    });
+    console.log('Send queue: BullMQ on', sendQueue.name);
+  }
+} catch (e) { console.error('[queue] disabled:', e.message); sendQueue = null; }
+
+function directSend(jid, content, options) {
+  const p = queue.then(() => deliver(jid, content, options));
   queue = p.catch(() => {});
   return p;
+}
+
+function enqueueSend(jid, content, options) {
+  if (sendQueue && sendQueue.ready()) {
+    return sendQueue.add(jid, content, options).catch((e) => {
+      if (e && e.queueDown) { console.error('[queue]', e.message, '- sending directly'); return directSend(jid, content, options); }
+      throw e;
+    });
+  }
+  return directSend(jid, content, options);
 }
 
 const reply = (jid, text) => enqueueSend(jid, { text });
@@ -118,8 +157,32 @@ const MEDIA = {
   ptvMessage: 'ptv', // round video note
 };
 
-const download = (msg, info) =>
+const rawDownload = (msg, info) =>
   downloadMediaMessage({ key: msg.key, message: info.content }, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
+// Keep the last few downloaded files for a minute so the history can reuse them instead of downloading again
+const recentDownloads = new Map();
+async function download(msg, info) {
+  const buf = await rawDownload(msg, info);
+  try {
+    recentDownloads.set(msg.key.id, buf);
+    if (recentDownloads.size > 5) recentDownloads.delete(recentDownloads.keys().next().value);
+    setTimeout(() => recentDownloads.delete(msg.key.id), 60000).unref();
+  } catch (_) { /* cache only */ }
+  return buf;
+}
+
+// ---------- Conversation history (features/history): optional, can never stop forwarding ----------
+let history = { enabled: false, recordIncoming() {}, recordOutgoing() {}, recordBotMessage() {}, recordEdit() {}, recordDelete() {} };
+try {
+  const dbPath = process.env.DB_PATH || path.join(__dirname, 'bridge.db');
+  history = require('./features/history').createHistory({
+    dataDir: path.dirname(dbPath),
+    botId: process.env.DB_PATH ? path.basename(path.dirname(dbPath)) : 'single',
+    getGroup: (jid) => q.getGroup.get(jid),
+    isLinkedClient: (jid) => q.linesForClient.all(jid).length > 0,
+    download: async (msg, info) => recentDownloads.get(msg.key.id) || rawDownload(msg, info),
+  });
+} catch (e) { console.error('[history] disabled:', e.message); }
 
 // Re-create a message (text or media) in another chat, with an optional label on top.
 // `buffer` lets the caller download media once and send it to several chats.
@@ -385,6 +448,10 @@ async function handleSyncEvent(msg, info) {
   if (info.type === 'reactionMessage') return handleReaction(msg, chat, info.inner);
   const pm = info.inner;
   const T = proto.Message.ProtocolMessage.Type;
+  if (pm.type === T.MESSAGE_EDIT || pm.type === T.REVOKE) {
+    // WhatsApp sometimes delivers the same edit/delete event twice (also after a restart): act on it once
+    try { if (inbox && msg.key.id && !inbox.firstSight(chat, msg.key.id)) return; } catch (e) { console.error('[inbox]', e.message); }
+  }
   if (pm.type === T.MESSAGE_EDIT) return handleEdit(msg, chat, group, pm);
   if (pm.type === T.REVOKE) return handleRevoke(msg, chat, group, pm);
   if (pm.type === T.EPHEMERAL_SETTING) return onEphemeral(chat, Number(pm.ephemeralExpiration || 0), true);
@@ -392,10 +459,23 @@ async function handleSyncEvent(msg, info) {
 }
 
 async function handleEdit(msg, chat, group, pm) {
+  try {
+    const e = pm.editedMessage ? readMessage({ message: pm.editedMessage }) : null;
+    if (pm.key?.id && e) history.recordEdit({ chat, targetId: pm.key.id, text: e.text });
+  } catch (e) { console.error('[history]', e.message); }
   if (!SETTINGS.syncEdits) return;
   const origId = pm.key?.id;
   const edited = pm.editedMessage ? readMessage({ message: pm.editedMessage }) : null;
   if (!origId || !edited) return;
+  // the original is still waiting in the delivery queue: make it carry the new text
+  try {
+    if (inbox) inbox.amend(chat, origId, (m) => {
+      const c = normalizeMessageContent(m.message) || {};
+      if (c.conversation !== undefined) c.conversation = edited.text;
+      else if (c.extendedTextMessage) c.extendedTextMessage.text = edited.text;
+      else for (const k of ['imageMessage', 'videoMessage', 'documentMessage']) if (c[k]) c[k].caption = edited.text;
+    });
+  } catch (e) { console.error('[inbox]', e.message); }
   const rows = q.mapByOriginal.all(chat, origId).filter((r) => r.kind !== 'label');
   if (!rows.length) return;
 
@@ -441,6 +521,12 @@ async function handleEdit(msg, chat, group, pm) {
 async function handleRevoke(msg, chat, group, pm) {
   const origId = pm.key?.id;
   if (!origId) return;
+  try { history.recordDelete({ chat, targetId: origId }); } catch (e) { console.error('[history]', e.message); }
+  // the original is still waiting in the delivery queue: deleted before it was sent, so never send it
+  try {
+    const isClientChat = q.linesForClient.all(chat).length > 0;
+    if (inbox && (isClientChat ? SETTINGS.clientDeleteMode !== 'ignore' : SETTINGS.syncDeveloperDeletes)) inbox.cancel(chat, origId);
+  } catch (e) { console.error('[inbox]', e.message); }
   const rows = q.mapByOriginal.all(chat, origId);
   if (!rows.length) return;
   const now = Date.now();
@@ -603,6 +689,7 @@ async function handleSecretEncrypted(msg, info) {
   if (!rows.length) return;
   const text = decryptEditText(msg, chat, targetId);
   if (text) return handleEdit(msg, chat, group, { key: { id: targetId }, editedMessage: { conversation: text } });
+  try { history.recordEdit({ chat, targetId, text: null }); } catch (e) { console.error('[history]', e.message); }
   const now = Date.now();
   const key = `${chat}:${targetId}`;
   if (now - (encEditNoticed.get(key) || 0) < 5 * 60000) return;
@@ -646,7 +733,7 @@ async function handleSecretEncrypted(msg, info) {
 }
 
 // ---------- Message routing ----------
-async function onMessage(msg) {
+async function onMessage(msg, ctx) { // ctx is set when the message comes from the guaranteed-forwarding inbox
   const chat = msg.key.remoteJid;
   if (!chat || chat === 'status@broadcast') return;
   if (msg.key.fromMe && ownSentIds.has(msg.key.id)) return; // the bot's own sends
@@ -680,19 +767,33 @@ async function onMessage(msg) {
   if (lines.length) {
     const sender = msg.pushName || 'Client';
     const now = Date.now();
-    const buffer = MEDIA[info.type] ? await download(msg, info) : null; // download media once
+    // download media once; if it fails here, copyTo tries again per line instead of dropping the whole message
+    const buffer = MEDIA[info.type] ? await download(msg, info).catch((e) => { console.error('Media download failed, will retry per line:', e.message); return null; }) : null;
+    const failed = [];
     for (const line of lines) {
+      if (ctx && ctx.isDone(line)) continue; // this line already got it on an earlier attempt
       try {
         const ids = await copyTo(line, msg, info, forwardLabel(group, sender), buffer);
         for (const id of ids) q.addForward.run(id, chat, now);
         recordCopies(msg, info, 'to_line', line, ids);
         rememberSecret(msg, chat);
         q.log.run(now, chat, line, sender, info.type, info.text);
+        if (ctx) ctx.markDone(line);
       } catch (e) {
         console.error(`Forward ${label(group)} -> ${groupLabel(line)} failed:`, e.message);
+        // media that can never be downloaded (expired): after many tries tell the line instead of blocking the chat forever
+        if (ctx && ctx.attempts >= 12 && MEDIA[info.type] && /download|media|410|404|expired|decrypt|reupload/i.test(e.message)) {
+          try {
+            await enqueueSend(line, { text: labelled(forwardLabel(group, sender), `⚠ A ${MEDIA[info.type]} could not be downloaded from WhatsApp. Please check the original group.`) });
+            ctx.markDone(line); continue;
+          } catch (_) { /* fall through: retry */ }
+        }
+        failed.push(e);
       }
     }
+    if (!failed.length) { try { history.recordIncoming({ chat, group, msg, info, buffer }); } catch (e) { console.error('[history]', e.message); } }
     q.setPending.run(chat, now, now + SETTINGS.replyTimeoutMinutes * 60000);
+    if (ctx && failed.length) throw failed[0]; // the inbox retries the lines that failed, later, with backoff
     return;
   }
 
@@ -706,6 +807,7 @@ async function onMessage(msg) {
     const ids = await copyTo(fwd.client_jid, msg, info, null);
     recordCopies(msg, info, 'to_client', fwd.client_jid, ids);
     rememberSecret(msg, chat);
+    try { history.recordOutgoing({ clientChat: fwd.client_jid, line: chat, msg, info, sentIds: ids }); } catch (e) { console.error('[history]', e.message); }
     q.clearPending.run(fwd.client_jid);
     q.log.run(Date.now(), chat, fwd.client_jid, msg.pushName || 'Service line', info.type, info.text);
     if (!ids.length) return reply(chat, 'Could not deliver that message type to the client.');
@@ -734,7 +836,8 @@ async function checkTimers() {
     const last = q.getDefault.get(p.client_jid);
     if (last && now - last.sent_at < SETTINGS.defaultCooldownMinutes * 60000) continue;
     try {
-      await reply(p.client_jid, SETTINGS.defaultMessage);
+      const sentDefault = await reply(p.client_jid, SETTINGS.defaultMessage);
+      try { history.recordBotMessage({ chat: p.client_jid, text: SETTINGS.defaultMessage, sentId: sentDefault?.key?.id }); } catch (e) { console.error('[history]', e.message); }
       q.setDefault.run(p.client_jid, now);
       q.log.run(now, 'bot', p.client_jid, 'bot', 'default', SETTINGS.defaultMessage);
     } catch (e) {
@@ -751,6 +854,38 @@ const pruneMessageMap = () => {
 };
 pruneMessageMap();
 setInterval(pruneMessageMap, 86400000).unref();
+
+// ---------- Guaranteed forwarding (features/inbox): messages that must reach a group are saved first, retried until delivered ----------
+let inbox = null;
+try {
+  if (process.env.INBOX_ENABLED !== 'false') {
+    const { BufferJSON } = require('@whiskeysockets/baileys');
+    inbox = require('./features/inbox').createInbox({
+      db: require('./db').db, isConnected: () => state.connected, handle: (m, ctx) => onMessage(m, ctx),
+      serialize: (m) => JSON.stringify({ ...m, messageTimestamp: Number(m.messageTimestamp) || undefined }, BufferJSON.replacer),
+      deserialize: (raw) => JSON.parse(raw, BufferJSON.reviver),
+      baseMs: Number(process.env.INBOX_BASE_MS) || 2000, tickMs: Number(process.env.INBOX_TICK_MS) || 1000,
+    });
+    inbox.start();
+    inbox.cleanup();
+    setInterval(() => { try { inbox.cleanup(); } catch (_) { /* ignore */ } }, 86400000).unref();
+  }
+} catch (e) { console.error('[inbox] disabled:', e.message); inbox = null; }
+
+// Is this a message the bot must forward (client message in a linked group, or a swipe-reply to a forwarded message)?
+function inboxWants(m) {
+  if (!inbox) return false;
+  try {
+    const chat = m.key && m.key.remoteJid;
+    if (!chat || !chat.endsWith('@g.us') || m.key.fromMe) return false;
+    const info = readMessage(m);
+    if (!info || !isForwardable(info.type)) return false;
+    const group = ensureGroup(chat);
+    if (group.is_admin) return false;
+    if (q.linesForClient.all(chat).length) return true;
+    return !!(info.quotedId && q.getForward.get(info.quotedId));
+  } catch (_) { return false; }
+}
 
 // ---------- Connection ----------
 let generation = 0; // ignore events from old connections after a restart
@@ -778,6 +913,7 @@ async function start() {
       qrcodeTerminal.generate(qr, { small: true });
     }
     if (connection === 'open') {
+      try { if (inbox) inbox.kick(); } catch (_) { /* ignore */ }
       state.qr = null;
       state.connected = true;
       state.me = sock.user?.id || null;
@@ -816,6 +952,9 @@ async function start() {
     if (type !== 'notify') return;
     for (const m of messages) {
       try {
+        if (inboxWants(m)) { // saved first, forwarded by the inbox worker (retried until delivered)
+          try { inbox.add(m, 'forward'); continue; } catch (e) { console.error('[inbox] could not save the message, forwarding directly:', e.message); }
+        }
         await onMessage(m);
       } catch (e) {
         console.error('Message error:', e.message);
@@ -836,7 +975,7 @@ async function resetLogin() {
   setTimeout(start, 1000);
 }
 
-module.exports = { state, refreshGroups: () => refreshGroups(), resetLogin, SETTINGS };
+module.exports = { state, refreshGroups: () => refreshGroups(), resetLogin, SETTINGS, history, queue: sendQueue, inbox, groupName: (jid) => { try { return groupLabel(jid); } catch (_) { return jid; } } };
 
 for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => process.exit(0));
 

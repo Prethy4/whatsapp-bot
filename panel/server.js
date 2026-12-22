@@ -282,6 +282,31 @@ app.get('/app', requireUser, async (req, res) => {
   }
 });
 
+// Binary pass-through (PDF export, media files): streamed with the original headers. Same login + ownership checks as /api.
+const { Readable } = require('stream');
+async function proxyBinary(req, res, pathname, search) {
+  const bot = activeBot(req);
+  if (!bot) return res.status(404).json({ error: 'Not found' });
+  if (!sup.isRunning(bot.id)) return res.status(503).json({ error: 'Bot is stopped' });
+  try {
+    const r = await sup.botFetch(bot, pathname + (search || ''), { timeout: 300000, redirect: 'manual' });
+    if (r.status >= 300 && r.status < 400 && r.headers.get('location')) return res.redirect(302, r.headers.get('location'));
+    res.status(r.status).set('Cache-Control', 'no-store');
+    for (const h of ['content-type', 'content-disposition']) if (r.headers.get(h)) res.set(h, r.headers.get(h));
+    if (!r.body) return res.end();
+    const stream = Readable.fromWeb(r.body);
+    stream.on('error', () => res.destroy());
+    stream.pipe(res);
+  } catch (_) {
+    if (!res.headersSent) res.status(503).json({ error: 'Bot is stopped' }); else res.destroy();
+  }
+}
+app.get('/api/history/export', requireUser, (req, res) => proxyBinary(req, res, '/api/history/export', new URL(req.originalUrl, 'http://x').search));
+app.get('/media/:id', requireUser, (req, res) => {
+  if (!/^[0-9a-f]{18}$/.test(req.params.id)) return res.status(404).send('Not found');
+  return proxyBinary(req, res, '/media/' + req.params.id, '');
+});
+
 app.use('/api', requireUser, express.json({ limit: '5mb' }), async (req, res) => {
   const bot = activeBot(req);
   if (!bot) return res.status(404).json({ error: 'No bot selected' });

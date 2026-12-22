@@ -100,6 +100,11 @@ function launch(botId) {
       WEB_PASSWORD: bot.internal_password,
     };
     for (const k of ['TZ', 'LOG_LEVEL', 'BAILEYS_LOG_LEVEL', 'LOG_QR']) if (process.env[k]) env[k] = process.env[k];
+    // Conversation history settings (features/history): only these names are passed on, no other panel secret
+    for (const k of ['HISTORY_ENABLED', 'STORAGE_PROVIDER', 'R2_ACCOUNT_ID', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'R2_BUCKET',
+      'CLOUDINARY_CLOUD_NAME', 'CLOUDINARY_API_KEY', 'CLOUDINARY_API_SECRET', 'HISTORY_RETENTION_DAYS', 'PANEL_PUBLIC_URL',
+      'REDIS_URL', 'RUSTFS_ENDPOINT', 'RUSTFS_ACCESS_KEY', 'RUSTFS_SECRET_KEY', 'RUSTFS_BUCKET', 'RUSTFS_REGION']) if (process.env[k]) env[k] = process.env[k];
+    env.BOT_NAME = bot.name;
     if (process.platform === 'win32') for (const k of ['SystemRoot', 'windir', 'TEMP', 'TMP']) if (process.env[k]) env[k] = process.env[k];
 
     const child = spawn(process.execPath, [BOT_JS], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -192,6 +197,7 @@ async function botFetch(bot, pathname, opts = {}) {
     method: opts.method || 'GET',
     headers,
     body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+    redirect: opts.redirect,
     signal: AbortSignal.timeout(opts.timeout || 8000),
   });
 }

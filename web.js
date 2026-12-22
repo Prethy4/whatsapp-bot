@@ -8,6 +8,13 @@ const express = require('express');
 const QRCode = require('qrcode');
 const { q, planLinks, applyLinks, parseCsv, linkSummary, groupRole } = require('./db');
 
+// Optional features (history, link guard). If a feature file is missing or broken the page still works.
+let INBOX_CARD = '', HISTORY_CARD = '', LINK_GUARD_SCRIPT = '', linkGuard = { allExisting: () => null };
+try { INBOX_CARD = require('./features/inbox/routes').CARD; } catch (e) { console.error('[inbox] page card off:', e.message); }
+try { HISTORY_CARD = require('./features/history/routes').CARD; } catch (e) { console.error('[history] page card off:', e.message); }
+try { linkGuard = require('./features/link-guard'); LINK_GUARD_SCRIPT = linkGuard.SCRIPT; } catch (e) { console.error('[link-guard] off:', e.message); }
+const guardPlan = (plan) => { try { return linkGuard.allExisting(plan); } catch (_) { return null; } };
+
 function safeEqual(a, b) {
   const x = Buffer.from(String(a));
   const y = Buffer.from(String(b));
@@ -47,6 +54,11 @@ function startWeb(bot) {
       res.set('WWW-Authenticate', 'Basic realm="WhatsApp Bridge"').status(401).send('Login required');
     }, 800); // slows down password guessing
   });
+
+  try { require('./features/history/routes').registerHistoryRoutes(app, bot.history, { botName: process.env.BOT_NAME }); } catch (e) { console.error('[history] routes off:', e.message); }
+
+  try { require('./features/inbox/routes').registerInboxRoutes(app, bot.inbox, { nameOf: bot.groupName }); } catch (e) { console.error('[inbox] routes off:', e.message); }
+  try { if (bot.queue) bot.queue.mountBoard(app); } catch (e) { console.error('[queue] monitor off:', e.message); }
 
   app.get('/', (_req, res) => res.type('html').send(PAGE));
 
@@ -127,6 +139,8 @@ function startWeb(bot) {
     const { client_jid, line_jids } = req.body || {};
     if (!client_jid || !Array.isArray(line_jids) || !line_jids.length) return res.status(400).json({ error: 'Choose a client group and at least one service line.' });
     const plan = planLinks(line_jids.map((line) => ({ client: client_jid, line })));
+    const dup = guardPlan(plan);
+    if (dup) return res.status(409).json({ error: dup });
     res.json({
       add: plan.add.map((a) => ({ client: `G${a.client.code} · ${a.client.name}`, line: `G${a.line.code} · ${a.line.name}`, exists: a.exists })),
       problems: plan.problems,
@@ -137,6 +151,8 @@ function startWeb(bot) {
     const { client_jid, line_jids } = req.body || {};
     if (!client_jid || !Array.isArray(line_jids) || !line_jids.length) return res.status(400).json({ error: 'Nothing to link.' });
     const plan = planLinks(line_jids.map((line) => ({ client: client_jid, line })));
+    const dup = guardPlan(plan);
+    if (dup) return res.status(409).json({ error: dup });
     res.json({ saved: applyLinks(plan.add.filter((a) => !a.exists), false) });
   });
 
@@ -276,6 +292,10 @@ ${CSV_CARD}
   <div class="scroll"><table id="links"></table></div>
 </div>
 
+${INBOX_CARD}
+
+${HISTORY_CARD}
+
 <div class="card">
   <h2>Waiting for a reply</h2>
   <div id="waiting" class="muted">—</div>
@@ -320,6 +340,7 @@ async function loadData() {
     ? DATA.waiting.map((w) => esc(w.name) + ' — ' + w.minutes + ' min').join('<br>') : 'No client is waiting.';
 }
 
+${LINK_GUARD_SCRIPT}
 let selClient = null;          // jid
 const selLines = new Set();   // jids
 
@@ -335,13 +356,13 @@ function renderPickers() {
   const lf = document.getElementById('lSearch').value.toLowerCase();
   const match = (g, f) => !f || g.name.toLowerCase().includes(f) || ('g' + g.code) === f;
   document.getElementById('cList').innerHTML = groups.filter((g) => match(g, cf))
-    .map((g) => pickRow(g, g.jid === selClient, "chooseClient('" + g.jid + "')", false)).join('') || '<div class="pick muted">No groups found</div>';
+    .map((g) => clientRow(g)).join('') || '<div class="pick muted">No groups found</div>';
   document.getElementById('lList').innerHTML = groups.filter((g) => g.jid !== selClient && match(g, lf))
-    .map((g) => pickRow(g, selLines.has(g.jid), "toggleLine('" + g.jid + "')", true)).join('') || '<div class="pick muted">No groups found</div>';
+    .map((g) => lineRow(g)).join('') || '<div class="pick muted">No groups found</div>';
   reviewLink();
 }
 
-function chooseClient(jid) { selClient = jid; selLines.delete(jid); renderPickers(); }
+function chooseClient(jid) { selClient = jid; selLines.delete(jid); pruneDisabled(); renderPickers(); }
 function toggleLine(jid) { selLines.has(jid) ? selLines.delete(jid) : selLines.add(jid); renderPickers(); }
 
 let reviewTimer;
@@ -357,7 +378,7 @@ function reviewLink() {
       box.className = '';
       box.innerHTML =
         (client ? '<div><b>Client group:</b><br>' + esc(client) + '</div>' : '') +
-        '<div style="margin-top:8px"><b>Will forward to:</b><br>' + p.add.map((a) => esc(a.line) + (a.exists ? ' <span class="muted">(already linked)</span>' : '')).join('<br>') + '</div>' +
+        '<div style="margin-top:8px"><b>Will forward to:</b><br>' + fresh.map((a) => esc(a.line)).join('<br>') + '</div>' +
         p.problems.map((x) => '<div class="problem">⚠ ' + esc(x) + '</div>').join('') +
         '<p style="margin:10px 0 6px">Is this correct?</p>' +
         '<div class="row"><button class="primary" onclick="applyLink()" ' + (fresh.length ? '' : 'disabled') + '>Yes, link</button><button onclick="clearLink()">No, clear</button></div>';
